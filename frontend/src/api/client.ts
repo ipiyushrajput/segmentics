@@ -1,0 +1,393 @@
+/** REST client. Paths are relative so the app works behind nginx and behind the Vite proxy. */
+
+import type { LadderSync } from '../lib/ladderSync'
+import type { PreviewDelivery } from '../lib/previewLoader'
+import type { PlaylistSnapshotData, SegmentResultData } from '../ws/messages'
+
+// The path the app is served under (`/streamlens/` by default, from VITE_BASE_PATH), without
+// its trailing slash. The API and the WebSockets sit below it, so the page reaches them on its
+// own origin wherever it is mounted.
+const BASE_PATH = import.meta.env.BASE_URL.replace(/\/$/, '')
+const API_BASE = import.meta.env.VITE_API_BASE || `${BASE_PATH}/api`
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly detail: unknown,
+  ) {
+    super(message)
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...init?.headers,
+    },
+  })
+  if (!response.ok) {
+    let detail: unknown = await response.text()
+    try {
+      detail = JSON.parse(detail as string)
+    } catch {
+      /* the body is not JSON; the text is the detail */
+    }
+    const message =
+      typeof detail === 'object' && detail !== null && 'detail' in detail
+        ? String((detail as { detail: unknown }).detail)
+        : `Request to ${path} returned HTTP ${response.status}`
+    throw new ApiError(message, response.status, detail)
+  }
+  if (response.status === 204) return undefined as T
+  return (await response.json()) as T
+}
+
+export const api = {
+  get: <T>(path: string) => request<T>(path),
+  post: <T>(path: string, body?: unknown) =>
+    request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
+  put: <T>(path: string, body?: unknown) =>
+    request<T>(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) }),
+  del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
+  upload: <T>(path: string, form: FormData) =>
+    request<T>(path, { method: 'POST', body: form }),
+  url: (path: string) => `${API_BASE}${path}`,
+}
+
+/**
+ * Where the page reaches a path the backend handed it. The backend names its own routes
+ * (`/api/proxy?u=…`, `/api/drm/license`) and knows nothing of the prefix nginx serves it
+ * under, so a backend path is re-rooted on this page's API base. An absolute URL — a licence
+ * server in `direct` mode — is returned unchanged.
+ */
+export function publicPath(path: string): string {
+  if (path === '/api' || path.startsWith('/api/') || path.startsWith('/api?')) {
+    return `${API_BASE}${path.slice('/api'.length)}`
+  }
+  return path
+}
+
+export function wsUrl(path: string): string {
+  const configured = import.meta.env.VITE_WS_BASE
+  if (configured) return `${configured}${path.replace(/^\/ws/, '')}`
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}${BASE_PATH}${path}`
+}
+
+// --- typed endpoints --------------------------------------------------------
+
+export interface JobSummary {
+  id: string
+  type: string
+  status: string
+  channel_name: string
+  urls: Record<string, string | null>
+  options: Record<string, unknown>
+  progress: number
+  elapsed_s: number
+  remaining_s: number
+  created_at: string
+  started_at: string | null
+  ends_at: string | null
+  finished_at: string | null
+  counts: Record<string, number>
+  verdict: Record<string, unknown> | null
+  error: string | null
+  parent_job_id: string | null
+}
+
+/**
+ * What the player needs for one channel, worked out by the backend.
+ *
+ * `license_path` is this application's own relay, never the licence server: the browser has
+ * no route to that server and it sends no CORS headers. A clear channel comes back with empty
+ * strings and the player is configured exactly as it was before DRM existed.
+ */
+export interface PlayerDrm {
+  protected: boolean
+  system: string
+  system_label: string
+  key_system: string
+  license_path: string
+  /**
+   * 'relay' means `license_path` is this application's own relay endpoint; 'direct' means it
+   * is the licence server's own URL and the browser posts to it, which a deployment chooses
+   * in Settings -> DRM.
+   */
+  license_request_path: 'relay' | 'direct'
+  configured: boolean
+}
+
+export interface RealtimeSession extends JobSummary {
+  ws_url: string
+  player_url: string
+  player_drm: PlayerDrm
+  /** Where the preview loads from (`app/preview.py`). */
+  preview: PreviewDelivery
+}
+
+/** The deployment's DRM configuration. Credentials are reported as set or not set, never read back. */
+export interface DrmSettings {
+  enabled: boolean
+  license_url: string
+  cpix_content_id: string
+  keys_configured: boolean
+  playback_configured: boolean
+  /** Whether an evidence bundle carries the decrypted media beside the encrypted bytes. */
+  decrypt_evidence: boolean
+  /** Where the browser sends the licence challenge: through this analyzer, or straight on. */
+  license_request_path: 'relay' | 'direct'
+  configured: boolean
+  endpoint: string
+  client_cert_set: boolean
+  client_key_set: boolean
+  server_cert_set: boolean
+}
+
+/** One report file stored against an analysed channel. */
+export interface ChannelReport {
+  id: number
+  format: string
+  size_bytes: number
+  created_at: string
+  url: string
+  exists: boolean
+}
+
+/** A finished analysis, read back from the database rather than the job manager. */
+export interface RecordingState {
+  available: boolean
+  mode?: 'full' | 'incidents' | 'unknown'
+  segments?: number
+  bytes?: number
+  clips?: number
+  decrypted?: number
+  stopped_reason?: string
+}
+
+export interface AnalysedChannel extends JobSummary {
+  reports: ChannelReport[]
+  recording?: RecordingState
+}
+
+/** A run's downloadable files; each URL is this server's, never a storage or CDN address. */
+export interface JobDownloads {
+  job_id: string
+  running: boolean
+  /** Reports and archives are written when a run ends; true while that is under way. */
+  preparing: boolean
+  html: { report_id: number | null; url: string | null }
+  pdf: { report_id: number | null; url: string | null }
+  evidence: { available: boolean; url: string }
+  network_log: { available: boolean; url: string }
+  recording: { available: boolean; url: string }
+}
+
+/** One playlist fetch from the poll log, with the lines a finding points at. */
+export interface PollData {
+  seq: number
+  at: string
+  layer: string
+  variant: string
+  kind: string
+  url: string
+  final_url: string | null
+  status: number
+  error: string | null
+  ttfb_ms: number | null
+  total_ms: number
+  bytes: number
+  msn: number | null
+  last_msn: number | null
+  headers: Record<string, string>
+  hops: { url: string; status: number; location: string | null }[]
+  raw: string
+  previous: (Omit<PollData, 'previous' | 'highlights' | 'curl' | 'exact'> & { raw: string }) | null
+  highlights?: { line: number; reason: string }[]
+  curl?: string
+  exact?: boolean
+}
+
+export interface LocateRequest {
+  seq?: number | null
+  variant?: string | null
+  at?: string | null
+  evidence?: Record<string, unknown>
+  text?: string
+}
+
+export interface FeedbackData {
+  id: number
+  job_id: string
+  rule_id: string
+  stream_layer: string
+  variant: string | null
+  verdict: 'confirmed' | 'false_positive'
+  note: string | null
+  created_at: string | null
+}
+
+export interface AcknowledgementData {
+  id: number
+  channel_key: string
+  channel_name: string | null
+  rule_id: string
+  variant: string | null
+  note: string
+  created_at: string | null
+  expires_at: string | null
+}
+
+export interface RulePrecision {
+  confirmed: number
+  false_positive: number
+  reviewed: number
+  precision: number | null
+}
+
+export const endpoints = {
+  health: () => api.get<Record<string, unknown>>('/health'),
+
+  createRealtime: (body: unknown) => api.post<RealtimeSession>('/realtime/sessions', body),
+
+  drmSettings: () => api.get<{ drm: DrmSettings; endpoint_default: string }>('/drm/settings'),
+  saveDrmSettings: (body: unknown) => api.put<{ drm: DrmSettings }>('/drm/settings', body),
+  drmProbe: (url: string) =>
+    api.get<Record<string, unknown> & { player: PlayerDrm }>(
+      `/drm/probe?url=${encodeURIComponent(url)}`,
+    ),
+  stopRealtime: (id: string) => api.del<JobSummary>(`/realtime/sessions/${id}`),
+  realtimeResult: (id: string) => api.get<Record<string, unknown>>(`/realtime/sessions/${id}/result`),
+  realtimeManifests: (id: string) =>
+    api.get<{
+      manifests: { layer: string; variant: string; url: string; raw: string; at: string }[]
+      /** The latest round's MSN / DSN agreement per layer (`sequence.ladder_sync`). */
+      sync?: LadderSync[]
+    }>(`/realtime/sessions/${id}/manifests`),
+  realtimeSnapshot: (id: string, variant: string, at?: string) =>
+    api.get<{
+      variant: string
+      at: string
+      url: string
+      raw: string
+      diff: string[]
+      available: string[]
+      summary: Record<string, unknown>
+    }>(`/realtime/sessions/${id}/snapshots?variant=${encodeURIComponent(variant)}${at ? `&at=${encodeURIComponent(at)}` : ''}`),
+
+  createAging: (body: unknown) => api.post<JobSummary>('/aging/jobs', body),
+  /** `stored_error` is set when the jobs from before this process started could not be read. */
+  listAging: () =>
+    api.get<{ jobs: JobSummary[]; stored_error?: string | null }>('/aging/jobs'),
+  readAging: (id: string) => api.get<JobSummary>(`/aging/jobs/${id}`),
+  cancelAging: (id: string) => api.del<JobSummary>(`/aging/jobs/${id}`),
+  /** Delete a finished aging job and everything it wrote; a running one is refused (409). */
+  deleteAging: (id: string) =>
+    api.del<{ deleted: boolean; id: string }>(`/aging/jobs/${id}?purge=true`),
+
+  /** Every playlist poll of a run as files, a HAR and a CSV. Read from the database. */
+  /** What a run offers to download, for the Reports tab's per-run menu. */
+  jobDownloads: (jobId: string) => api.get<JobDownloads>(`/jobs/${jobId}/downloads`),
+  // No download address ends in `.zip`: some load balancers answer those paths themselves.
+  networkLogUrl: (jobId: string) => api.url(`/jobs/${jobId}/files/network-log`),
+  evidenceUrl: (jobId: string) => api.url(`/jobs/${jobId}/files/evidence`),
+  /** Every recorded rendition joined per clip, decrypted copies, and the clip's network log. */
+  recordingUrl: (jobId: string) => api.url(`/jobs/${jobId}/files/recording`),
+  jobFeedback: (jobId: string) => api.get<{ feedback: FeedbackData[] }>(`/jobs/${jobId}/feedback`),
+  giveFeedback: (
+    jobId: string,
+    body: { rule_id: string; stream_layer: string; variant: string | null; verdict: string; note?: string },
+  ) => api.post<FeedbackData>(`/jobs/${jobId}/feedback`, body),
+  rulePrecision: () => api.get<{ rules: Record<string, RulePrecision> }>('/rules/precision'),
+  jobAcknowledged: (jobId: string) =>
+    api.get<{ channel_key: string; acknowledgements: AcknowledgementData[] }>(`/jobs/${jobId}/acknowledged`),
+  acknowledge: (body: {
+    job_id?: string
+    playback_url?: string
+    rule_id: string
+    variant: string | null
+    note: string
+    expires_days?: number | null
+  }) => api.post<AcknowledgementData>('/acknowledgements', body),
+  unacknowledge: (id: number) => api.del<{ deleted: boolean }>(`/acknowledgements/${id}`),
+  /** One owner's escalation: text, findings, marked playlists and a cURL per request. */
+  escalationPackUrl: (jobId: string, owner: string) =>
+    api.url(`/jobs/${jobId}/files/escalation?owner=${encodeURIComponent(owner)}`),
+  /** The poll a finding fired on (or the rendition's poll at a moment), lines marked. */
+  locatePoll: (jobId: string, body: LocateRequest) =>
+    api.post<PollData>(`/jobs/${jobId}/polls/locate`, body),
+  agingSamples: (id: string, params: { from?: string; to?: string; maxPoints?: number } = {}) => {
+    const query = new URLSearchParams()
+    if (params.from) query.set('from', params.from)
+    if (params.to) query.set('to', params.to)
+    if (params.maxPoints) query.set('max_points', String(params.maxPoints))
+    const suffix = query.toString()
+    return api.get<JobSamples>(`/aging/jobs/${id}/samples${suffix ? `?${suffix}` : ''}`)
+  },
+
+  listChannels: () => api.get<{ channels: AnalysedChannel[]; count: number }>('/channels'),
+  readChannel: (id: string) =>
+    api.get<AnalysedChannel & Record<string, unknown>>(`/channels/${id}`),
+  deleteChannel: (id: string) =>
+    api.del<{ deleted: boolean; reports_removed: number }>(`/channels/${id}`),
+
+  listReports: (query = '') => api.get<{ reports: Record<string, unknown>[] }>(`/reports${query}`),
+  deleteReport: (id: number) => api.del<{ deleted: boolean }>(`/reports/${id}`),
+
+  settings: () => api.get<Record<string, unknown>>('/settings'),
+  saveSettings: (body: unknown) => api.put<Record<string, unknown>>('/settings', body),
+  rules: () => api.get<RuleCatalogue>('/settings/rules'),
+  /** Reassign one rule's severity. `null` restores the one the catalogue declares. */
+  setRuleSeverity: (ruleId: string, severity: string | null) =>
+    api.put<RuleCatalogue>(`/settings/rules/${encodeURIComponent(ruleId)}`, { severity }),
+}
+
+/** One declared check, with what it reports today beside what the catalogue declares. */
+export interface CatalogueRule {
+  id: string
+  layer: string
+  /** What the rule reports today: the override when there is one, else the declaration. */
+  severity: string
+  declared_severity: string
+  overridden: boolean
+  owner: string
+  owner_label: string
+  title: string
+  root_cause: string
+  fix: string
+  rebuffer_impact: string
+  reference: string
+  thresholds: string[]
+}
+
+export interface RuleCatalogue {
+  count: number
+  severities: string[]
+  overridden_count: number
+  rules: CatalogueRule[]
+}
+
+/** One job's stored samples, already shaped for the Realtime chart components. */
+export interface JobSamples {
+  job_id: string
+  range: {
+    from: string | null
+    to: string | null
+    first_sample: string | null
+    last_sample: string | null
+  }
+  counts: Record<string, number>
+  max_points: number
+  downsampled: boolean
+  snapshots: PlaylistSnapshotData[]
+  segments: SegmentResultData[]
+  /** Declared BANDWIDTH per rung, in bit/s, or null for a rung that declares none. */
+  declared: Record<string, number | null>
+  player: Record<string, unknown>[]
+  vpb: Record<string, { at: string; level_s: number; state: string }[]>
+  /** Set when the run recorded no player samples, which an aging run never does. */
+  player_note: string
+}
